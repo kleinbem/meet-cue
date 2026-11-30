@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>meet-cue</title>
+  <style>
+    :root {
+      --bg: #0c0e13;
+      --surface: #141821;
+      --surface-2: #1b2130;
+      --border: #262e40;
+      --text: #edf1f8;
+      --muted: #8b96ad;
+      --accent: #6aa6ff;
+      --accent-soft: rgba(106, 166, 255, 0.14);
+      --them: #f59e0b;
+      --me: #34d399;
+      --danger: #f87171;
+      --radius: 10px;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "JetBrains Mono", monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      height: 100dvh;
+    }
+
+    /* Compact single-row header (<12% viewport height) */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      min-height: 44px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.live { background: var(--me); box-shadow: 0 0 8px var(--me); }
+    .dot.err { background: var(--danger); }
+
+    .meters {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .meter {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .meter-track {
+      width: 44px;
+      height: 6px;
+      border-radius: 99px;
+      background: #202636;
+      overflow: hidden;
+    }
+
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 99px;
+      transition: width 80ms linear;
+    }
+    .meter-fill.them { background: var(--them); }
+    .meter-fill.me { background: var(--me); }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+    button:hover { border-color: #3a4661; background: #222a3d; }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #08101e;
+      font-weight: 600;
+    }
+    button.primary:hover { filter: brightness(1.08); }
+
+    button.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .panes {
+      display: grid;
+      grid-template-rows: minmax(0, 1.35fr) minmax(0, 1fr);
+      min-height: 0;
+    }
+
+    .pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .pane + .pane {
+      border-top: 1px solid var(--border);
+    }
+
+    .pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      background: rgba(20, 24, 33, 0.7);
+    }
+
+    .scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .empty {
+      color: var(--muted);
+      font-size: 13px;
+      padding: 8px 2px;
+    }
+
+    /* High-legibility cue cards */
+    .cue-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+    }
+
+    .cue-card.streaming {
+      border-color: rgba(106, 166, 255, 0.5);
+    }
+
+    .cue-meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .cue-body {
+      font-size: 15px;
+      line-height: 1.5;
+      color: var(--text);
+    }
+
+    .cue-body ul {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .cue-body p { margin: 0 0 6px; }
+    .cue-body p:last-child { margin-bottom: 0; }
+    .cue-body code {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      background: var(--surface-2);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+
+    .cue-err {
+      color: var(--danger);
+      font-size: 12px;
+      margin-top: 6px;
+    }
+
+    .thinking {
+      color: var(--muted);
+      font-style: italic;
+      font-size: 13px;
+    }
+
+    /* Live transcript lines */
+    .tx-line {
+      display: grid;
+      grid-template-columns: auto auto 1fr;
+      gap: 8px;
+      align-items: baseline;
+      font-size: 13px;
+    }
+
+    .tx-time {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .tx-tag {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .tx-tag.them { background: rgba(245, 158, 11, 0.16); color: var(--them); }
+    .tx-tag.me { background: rgba(52, 211, 153, 0.16); color: var(--me); }
+
+    /* Bottom silent prompt composer */
+    .composer {
+      display: flex;
+      gap: 6px;
+      padding: 8px 12px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+    }
+
+    .composer input {
+      flex: 1;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font: inherit;
+      font-size: 13px;
+    }
+    .composer input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+
+    /* Native popover panels for secondary controls (content-first noise reduction) */
+    [popover] {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      width: min(460px, 92vw);
+      max-height: 82dvh;
+      overflow-y: auto;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+    }
+    [popover]::backdrop {
+      background: rgba(0, 0, 0, 0.45);
+    }
+
+    @supports not selector(:popover-open) {
+      [popover]:not(.\:popover-open) { display: none; }
+    }
+
+    .pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      font-weight: 600;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 10px;
+    }
+
+    .field label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .field select, .field input, .field textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 9px;
+      font: inherit;
+      font-size: 13px;
+    }
+
+    .field textarea {
+      min-height: 200px;
+      resize: vertical;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: flex-end;
+      margin-top: 8px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 58px;
+      right: 14px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 7px;
+      font-size: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms ease;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span id="conn-dot" class="dot" title="SSE connection"></span>
+        <span>meet-cue</span>
+      </div>
+
+      <div class="meters" title="Live PipeWire levels">
+        <span class="meter">
+          THEM
+          <span class="meter-track"><span id="lvl-them" class="meter-fill them"></span></span>
+        </span>
+        <span class="meter">
+          ME
+          <span class="meter-track"><span id="lvl-me" class="meter-fill me"></span></span>
+        </span>
+      </div>
+
+      <div class="actions">
+        <button id="btn-cue" class="primary" title="Trigger cue (Ctrl+Enter)">Cue</button>
+        <button id="btn-auto" title="Auto-cue when [THEM] asks a question">Auto: Off</button>
+        <button popovertarget="ctx-popover" title="Meeting notes & docs">Context</button>
+        <button popovertarget="cfg-popover" title="Audio sources & model">Setup</button>
+      </div>
+    </header>
+
+    <main class="panes">
+      <section class="pane" aria-label="Live Cues">
+        <div class="pane-head">
+          <span>Cues</span>
+          <span id="model-badge">auto model</span>
+        </div>
+        <div id="cues" class="scroll">
+          <div class="empty">Hit <strong>Cue</strong> (or run <code>meet-cue trigger</code> via Hyprland hotkey) whenever you want concise talking points.</div>
+        </div>
+      </section>
+
+      <section class="pane" aria-label="Live Transcript">
+        <div class="pane-head">
+          <span>Transcript</span>
+          <span id="tx-count">0 lines</span>
+        </div>
+        <div id="transcript" class="scroll">
+          <div class="empty">Listening on PipeWire <code>[THEM]</code> + <code>[ME]</code>...</div>
+        </div>
+      </section>
+    </main>
+
+    <form id="ask-form" class="composer">
+      <input id="ask-input" type="text" placeholder="Silent follow-up (e.g. 'give a 1-line tradeoff') — Enter to send" autocomplete="off" />
+      <button type="submit">Ask</button>
+    </form>
+  </div>
+
+  <!-- Context popover -->
+  <div id="ctx-popover" popover>
+    <div class="pop-head">
+      <span>Meeting Context (cached in Skippy KV prefix)</span>
+      <button type="button" popovertarget="ctx-popover" popovertargetaction="hide">Close</button>
+    </div>
+    <div class="field">
+      <label for="ctx-text">Agenda, facts, architecture notes, or talking points</label>
+      <textarea id="ctx-text" placeholder="Paste agenda, key numbers, or project facts here..."></textarea>
+    </div>
+    <div class="row">
+      <button id="btn-save-ctx" type="button" class="primary">Save Context</button>
+    </div>
+  </div>
+
+  <!-- Setup popover -->
+  <div id="cfg-popover" popover>
+    <div class="pop-head">
+      <span>Audio &amp; Model Setup</span>
+      <button type="button" popovertarget="cfg-popover" popovertargetaction="hide">Close</button>
+    </div>
+    <div class="field">
+      <label for="sel-them">[THEM] Monitor source (Meet audio)</label>
+      <select id="sel-them"></select>
+    </div>
+    <div class="field">
+      <label for="sel-me">[ME] Microphone source</label>
+      <select id="sel-me"></select>
+    </div>
+    <div class="field">
+      <label for="sel-model">Mesh-LLM model (blank = auto)</label>
+      <input id="sel-model" list="model-list" placeholder="Auto-detect from /v1/models" />
+      <datalist id="model-list"></datalist>
+    </div>
+    <div class="row">
+      <button id="btn-pause" type="button">Pause Audio</button>
+      <button id="btn-export" type="button">Export MD</button>
+      <button id="btn-clear" type="button">Clear</button>
+      <button id="btn-save-cfg" type="button" class="primary">Apply</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const cuesEl = $("cues");
+    const txEl = $("transcript");
+    const state = {
+      autoCue: false,
+      audioPaused: false,
+      cues: new Map(),
+      txCount: 0,
+    };
+
+    function toast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => el.classList.remove("show"), 2400);
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    // Minimal safe markdown renderer for bullet points, bold, and inline code.
+    function renderMarkdown(md) {
+      const lines = md.split("\n");
+      let html = "";
+      let inList = false;
+      const inline = (s) => escapeHtml(s)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) {
+          if (inList) { html += "</ul>"; inList = false; }
+          continue;
+        }
+        const m = line.match(/^[-*•]\s+(.*)$/);
+        if (m) {
+          if (!inList) { html += "<ul>"; inList = true; }
+          html += `<li>${inline(m[1])}</li>`;
+        } else {
+          if (inList) { html += "</ul>"; inList = false; }
+          html += `<p>${inline(line)}</p>`;
+        }
+      }
+      if (inList) html += "</ul>";
+      return html || '<span class="thinking">Thinking...</span>';
+    }
+
+    function fmtTime(iso) {
+      try {
+        return new Date(iso).toLocaleTimeString([], { hour12: false });
+      } catch { return ""; }
+    }
+
+    function appendTranscript(entry) {
+      if (state.txCount === 0) txEl.innerHTML = "";
+      state.txCount++;
+      $("tx-count").textContent = `${state.txCount} lines`;
+
+      const row = document.createElement("div");
+      row.className = "tx-line";
+      const sp = entry.speaker === "them" ? "them" : "me";
+      row.innerHTML = `
+        <span class="tx-time">${fmtTime(entry.timestamp)}</span>
+        <span class="tx-tag ${sp}">${sp.toUpperCase()}</span>
+        <span>${escapeHtml(entry.text)}</span>
+      `;
+      txEl.appendChild(row);
+      txEl.scrollTop = txEl.scrollHeight;
+    }
+
+    function upsertCueCard(cue) {
+      if (state.cues.size === 0) cuesEl.innerHTML = "";
+      let rec = state.cues.get(cue.id);
+      if (!rec) {
+        const card = document.createElement("article");
+        card.className = "cue-card" + (cue.done ? "" : " streaming");
+        card.innerHTML = `
+          <div class="cue-meta">
+            <span>${escapeHtml(cue.trigger)}</span>
+            <span class="cue-time">${fmtTime(cue.timestamp)}</span>
+          </div>
+          <div class="cue-body"></div>
+          <div class="cue-err"></div>
+        `;
+        // Newest cue at the top so your eyes stay pinned to one spot during a call.
+        cuesEl.prepend(card);
+        rec = {
+          card,
+          bodyEl: card.querySelector(".cue-body"),
+          errEl: card.querySelector(".cue-err"),
+          metaTimeEl: card.querySelector(".cue-time"),
+          text: cue.content || "",
+        };
+        state.cues.set(cue.id, rec);
+      }
+      rec.bodyEl.innerHTML = renderMarkdown(rec.text);
+      if (cue.done) {
+        rec.card.classList.remove("streaming");
+        if (cue.model) {
+          $("model-badge").textContent = cue.model;
+          rec.metaTimeEl.textContent = `${fmtTime(cue.timestamp)} · ${cue.model}`;
+        }
+      }
+      if (cue.error) {
+        rec.errEl.textContent = cue.error;
+      }
+    }
+
+    function syncAutoBtn() {
+      const btn = $("btn-auto");
+      btn.textContent = state.autoCue ? "Auto: On" : "Auto: Off";
+      btn.classList.toggle("active", state.autoCue);
+    }
+
+    function syncPauseBtn() {
+      $("btn-pause").textContent = state.audioPaused ? "Resume Audio" : "Pause Audio";
+    }
+
+    async function loadSetupOptions(currentThem, currentMe) {
+      try {
+        const [devRes, modRes] = await Promise.all([
+          fetch("/api/devices").then((r) => r.json()).catch(() => null),
+          fetch("/api/models").then((r) => r.json()).catch(() => null),
+        ]);
+
+        const fillSelect = (el, defaults, items, selected) => {
+          el.innerHTML = "";
+          const seen = new Set();
+          for (const [val, label] of defaults) {
+            seen.add(val);
+            el.add(new Option(label, val));
+          }
+          for (const s of items) {
+            if (seen.has(s.name)) continue;
+            seen.add(s.name);
+            el.add(new Option(`${s.name} [${s.state}]`, s.name));
+          }
+          if (selected && !seen.has(selected)) {
+            el.add(new Option(selected, selected));
+          }
+          el.value = selected;
+        };
+
+        const sources = devRes?.sources || [];
+        fillSelect(
+          $("sel-them"),
+          [["@DEFAULT_MONITOR@", "@DEFAULT_MONITOR@ (auto system output)"]],
+          sources.filter((s) => s.is_monitor),
+          currentThem
+        );
+        fillSelect(
+          $("sel-me"),
+          [["@DEFAULT_SOURCE@", "@DEFAULT_SOURCE@ (auto default mic)"]],
+          sources.filter((s) => !s.is_monitor),
+          currentMe
+        );
+
+        const dl = $("model-list");
+        dl.innerHTML = "";
+        for (const m of modRes?.models || []) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          dl.appendChild(opt);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    async function bootstrap() {
+      const snap = await fetch("/api/state").then((r) => r.json());
+      state.autoCue = snap.auto_cue;
+      state.audioPaused = snap.audio_paused;
+      $("ctx-text").value = snap.context || "";
+      $("sel-model").value = snap.model || "";
+      $("model-badge").textContent = snap.model || "auto model";
+      syncAutoBtn();
+      syncPauseBtn();
+
+      for (const entry of snap.transcript) appendTranscript(entry);
+      for (const cue of snap.cues) upsertCueCard(cue);
+      await loadSetupOptions(snap.them_source, snap.me_source);
+
+      const es = new EventSource("/api/events");
+      es.onopen = () => {
+        $("conn-dot").className = "dot live";
+      };
+      es.onerror = () => {
+        $("conn-dot").className = "dot err";
+      };
+      es.onmessage = (msg) => {
+        const ev = JSON.parse(msg.data);
+        switch (ev.type) {
+          case "transcript":
+            appendTranscript(ev);
+            break;
+          case "cue_start":
+            upsertCueCard({ id: ev.id, trigger: ev.trigger, timestamp: ev.timestamp, content: "", done: false });
+            break;
+          case "cue_thinking": {
+            const rec = state.cues.get(ev.id);
+            if (rec && !rec.text) rec.bodyEl.innerHTML = '<span class="thinking">Reasoning...</span>';
+            break;
+          }
+          case "cue_delta": {
+            const rec = state.cues.get(ev.id);
+            if (rec) {
+              rec.text += ev.delta;
+              rec.bodyEl.innerHTML = renderMarkdown(rec.text);
+            }
+            break;
+          }
+          case "cue_done": {
+            const rec = state.cues.get(ev.id);
+            if (rec) {
+              rec.card.classList.remove("streaming");
+              if (ev.model) $("model-badge").textContent = ev.model;
+              if (ev.error) rec.errEl.textContent = ev.error;
+            }
+            break;
+          }
+          case "level": {
+            const pct = Math.round((ev.level || 0) * 100);
+            const target = ev.speaker === "them" ? $("lvl-them") : $("lvl-me");
+            target.style.width = `${pct}%`;
+            break;
+          }
+          case "settings_updated":
+            state.autoCue = ev.auto_cue;
+            state.audioPaused = ev.audio_paused;
+            $("model-badge").textContent = ev.model || "auto model";
+            syncAutoBtn();
+            syncPauseBtn();
+            break;
+          case "cleared":
+            state.cues.clear();
+            state.txCount = 0;
+            cuesEl.innerHTML = '<div class="empty">Cleared.</div>';
+            txEl.innerHTML = '<div class="empty">Listening...</div>';
+            $("tx-count").textContent = "0 lines";
+            break;
+        }
+      };
+    }
+
+    async function triggerCue(prompt = null) {
+      await fetch("/api/trigger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt }),
+      });
+    }
+
+    $("btn-cue").addEventListener("click", () => triggerCue());
+
+    $("btn-auto").addEventListener("click", async () => {
+      state.autoCue = !state.autoCue;
+      syncAutoBtn();
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_cue: state.autoCue }),
+      });
+      toast(state.autoCue ? "Auto-cue enabled" : "Auto-cue off (manual/hotkey)");
+    });
+
+    $("ask-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = $("ask-input");
+      const val = input.value.trim();
+      input.value = "";
+      await triggerCue(val || null);
+    });
+
+    $("btn-save-ctx").addEventListener("click", async () => {
+      await fetch("/api/context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ context: $("ctx-text").value }),
+      });
+      $("ctx-popover").hidePopover?.();
+      toast("Context updated");
+    });
+
+    $("btn-save-cfg").addEventListener("click", async () => {
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          them_source: $("sel-them").value,
+          me_source: $("sel-me").value,
+          model: $("sel-model").value,
+        }),
+      });
+      $("cfg-popover").hidePopover?.();
+      toast("Settings applied");
+    });
+
+    $("btn-pause").addEventListener("click", async () => {
+      state.audioPaused = !state.audioPaused;
+      syncPauseBtn();
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audio_paused: state.audioPaused }),
+      });
+      toast(state.audioPaused ? "Audio capture paused" : "Audio capture resumed");
+    });
+
+    $("btn-export").addEventListener("click", async () => {
+      const res = await fetch("/api/export", { method: "POST" }).then((r) => r.json());
+      toast(res.path ? `Saved: ${res.path}` : `Export error: ${res.error}`);
+    });
+
+    $("btn-clear").addEventListener("click", async () => {
+      await fetch("/api/clear", { method: "POST" });
+      toast("Session cleared");
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.ctrlKey && e.key === "Enter") {
+        e.preventDefault();
+        triggerCue();
+      }
+    });
+
+    bootstrap();
+  </script>
+</body>
+</html>
