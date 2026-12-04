@@ -92,6 +92,7 @@ pub struct LevelUpdate {
 
 /// Manages one running `parec` capture worker for a single speaker channel.
 pub struct ChannelCapture {
+    stop_tx: tokio::sync::watch::Sender<bool>,
     handle: JoinHandle<()>,
 }
 
@@ -102,14 +103,40 @@ impl ChannelCapture {
         utterance_tx: mpsc::Sender<CapturedUtterance>,
         level_tx: mpsc::Sender<LevelUpdate>,
     ) -> Self {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(async move {
-            capture_loop(speaker, source, utterance_tx, level_tx).await;
+            capture_loop(speaker, source, utterance_tx, level_tx, stop_rx).await;
         });
-        Self { handle }
+        Self { stop_tx, handle }
     }
 
-    pub fn stop(self) {
-        self.handle.abort();
+    pub async fn stop(self) {
+        let _ = self.stop_tx.send(true);
+        let mut handle = self.handle;
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
+    }
+}
+
+async fn flush_utterance(
+    speaker: Speaker,
+    segmenter: &mut SpeechSegmenter,
+    utterance_tx: &mpsc::Sender<CapturedUtterance>,
+) {
+    if let Some(samples) = segmenter.flush() {
+        let duration_ms = (samples.len() as u64 * 1000) / SAMPLE_RATE as u64;
+        let wav_bytes = encode_pcm16_wav(&samples, SAMPLE_RATE);
+        let _ = utterance_tx
+            .send(CapturedUtterance {
+                speaker,
+                wav_bytes,
+                duration_ms,
+            })
+            .await;
     }
 }
 
@@ -118,8 +145,12 @@ async fn capture_loop(
     source: String,
     utterance_tx: mpsc::Sender<CapturedUtterance>,
     level_tx: mpsc::Sender<LevelUpdate>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
+        if *stop_rx.borrow() {
+            return;
+        }
         info!(%speaker, %source, "starting parec audio capture");
         let mut child = match Command::new("parec")
             .args([
@@ -139,14 +170,21 @@ async fn capture_loop(
             Ok(c) => c,
             Err(err) => {
                 warn!(%speaker, %source, error = %err, "failed to spawn parec; retrying in 3s");
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+                    _ = stop_rx.changed() => return,
+                }
                 continue;
             }
         };
 
         let Some(mut stdout) = child.stdout.take() else {
             warn!(%speaker, "parec stdout missing");
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let _ = child.kill().await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+                _ = stop_rx.changed() => return,
+            }
             continue;
         };
 
@@ -156,7 +194,16 @@ async fn capture_loop(
         let mut frame_counter: u64 = 0;
 
         loop {
-            match stdout.read_exact(&mut raw_buf).await {
+            let read_res = tokio::select! {
+                _ = stop_rx.changed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    flush_utterance(speaker, &mut segmenter, &utterance_tx).await;
+                    return;
+                }
+                res = stdout.read_exact(&mut raw_buf) => res,
+            };
+            match read_res {
                 Ok(_) => {
                     for (i, &chunk) in raw_buf.as_chunks::<2>().0.iter().enumerate() {
                         frame[i] = i16::from_le_bytes(chunk);
@@ -191,17 +238,7 @@ async fn capture_loop(
                     }
                 }
                 Err(err) => {
-                    if let Some(samples) = segmenter.flush() {
-                        let duration_ms = (samples.len() as u64 * 1000) / SAMPLE_RATE as u64;
-                        let wav_bytes = encode_pcm16_wav(&samples, SAMPLE_RATE);
-                        let _ = utterance_tx
-                            .send(CapturedUtterance {
-                                speaker,
-                                wav_bytes,
-                                duration_ms,
-                            })
-                            .await;
-                    }
+                    flush_utterance(speaker, &mut segmenter, &utterance_tx).await;
                     let status = child.wait().await.ok();
                     warn!(%speaker, %source, error = %err, ?status, "parec stream ended; reconnecting in 2s");
                     break;

@@ -75,7 +75,10 @@ async fn end_to_end_stt_transcript_and_streaming_cue() {
 
     // 2. Spin up meet-cue server pointing at the mock Mesh-LLM backend
     let tmp_dir = tempfile::tempdir().unwrap();
+    let cfg_path = tmp_dir.path().join("empty-config.toml");
+    std::fs::write(&cfg_path, "").unwrap();
     let mut cfg = AppConfig::load(ServeArgs {
+        config: Some(cfg_path),
         llm_url: Some(format!("{mock_base}/v1")),
         no_audio: true,
         export_dir: Some(tmp_dir.path().to_path_buf()),

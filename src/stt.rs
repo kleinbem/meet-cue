@@ -81,9 +81,9 @@ impl SttClient {
         // whisper-server exposes /health; Skippy/mesh-llm exposes /health or /v1/models.
         let base = self
             .endpoint
-            .split("/v1/")
-            .next()
-            .or_else(|| self.endpoint.split("/inference").next())
+            .split_once("/v1/")
+            .map(|(b, _)| b)
+            .or_else(|| self.endpoint.split_once("/inference").map(|(b, _)| b))
             .unwrap_or(&self.endpoint)
             .trim_end_matches('/');
         let health_url = format!("{base}/health");
@@ -94,30 +94,69 @@ impl SttClient {
     }
 }
 
-/// Filters common Whisper silence/non-speech hallucinations so they never pollute the transcript.
+fn is_sound_marker(inner: &str) -> bool {
+    matches!(
+        inner.trim().to_ascii_lowercase().as_str(),
+        "blank_audio"
+            | "music"
+            | "silence"
+            | "applause"
+            | "laughter"
+            | "cough"
+            | "sigh"
+            | "inaudible"
+            | "noise"
+            | "background noise"
+            | "music playing"
+            | "speaking"
+            | "crosstalk"
+    )
+}
+
+/// Filters common Whisper non-speech sound markers so they don't pollute the transcript.
 pub fn clean_whisper_text(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
 
-    // Strip bracketed/parenthesized sound markers like [BLANK_AUDIO], (music), [Silence].
+    // Strip only recognised bracketed/parenthesized sound markers like [BLANK_AUDIO], (cough), [Music].
     let mut cleaned = String::with_capacity(trimmed.len());
-    let mut depth_sq = 0usize;
-    let mut depth_paren = 0usize;
-    for ch in trimmed.chars() {
-        match ch {
-            '[' => depth_sq += 1,
-            ']' => depth_sq = depth_sq.saturating_sub(1),
-            '(' => depth_paren += 1,
-            ')' => depth_paren = depth_paren.saturating_sub(1),
-            _ if depth_sq == 0 && depth_paren == 0 => cleaned.push(ch),
-            _ => {}
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let open = chars[i];
+        let close = match open {
+            '[' => Some(']'),
+            '(' => Some(')'),
+            _ => None,
+        };
+        if let Some(close_ch) = close
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close_ch)
+        {
+            let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+            if is_sound_marker(&inner) {
+                i += rel_end + 2;
+                continue;
+            }
         }
+        cleaned.push(open);
+        i += 1;
     }
 
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = collapsed.to_ascii_lowercase();
+    if collapsed == "..." {
+        return String::new();
+    }
+    collapsed
+}
+
+/// Discards likely Whisper silence hallucinations only when supported by low confidence.
+pub fn filter_hallucination(text: &str, low_confidence: bool) -> String {
+    if !low_confidence {
+        return text.to_string();
+    }
+    let lower = text.to_ascii_lowercase();
     let hallucinations = [
         "thank you.",
         "thank you",
@@ -126,12 +165,12 @@ pub fn clean_whisper_text(raw: &str) -> String {
         "you",
         "bye.",
         "bye",
-        "...",
     ];
     if hallucinations.contains(&lower.as_str()) {
-        return String::new();
+        String::new()
+    } else {
+        text.to_string()
     }
-    collapsed
 }
 
 /// Supervised local CPU-only `whisper-server` child process.
@@ -154,7 +193,7 @@ impl SupervisedWhisperServer {
             "starting CPU-only whisper-server"
         );
 
-        let child = Command::new("whisper-server")
+        let mut child = Command::new("whisper-server")
             .args([
                 "--model",
                 model_str,
@@ -178,6 +217,12 @@ impl SupervisedWhisperServer {
             .context(
                 "spawning `whisper-server` (is whisper-cpp on PATH / inside `nix develop`?)",
             )?;
+
+        if let Some(mut stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            });
+        }
 
         let endpoint = format!("http://127.0.0.1:{port}/v1/audio/transcriptions");
         let mut server = Self { child, endpoint };
@@ -277,7 +322,12 @@ mod tests {
     #[test]
     fn cleans_whisper_markers_and_hallucinations() {
         assert_eq!(clean_whisper_text(" [BLANK_AUDIO] "), "");
-        assert_eq!(clean_whisper_text("Thank you."), "");
+        assert_eq!(clean_whisper_text("Thank you."), "Thank you.");
+        assert_eq!(filter_hallucination("Thank you.", true), "");
+        assert_eq!(
+            clean_whisper_text("We are (not staging) yet (cough) [Music] "),
+            "We are (not staging) yet"
+        );
         assert_eq!(
             clean_whisper_text("  (cough) How does your backup work? [Music] "),
             "How does your backup work?"

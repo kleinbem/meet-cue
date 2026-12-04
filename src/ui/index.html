@@ -96,10 +96,22 @@
     }
 
     .meter-fill {
+      display: block;
       height: 100%;
       width: 0%;
       border-radius: 99px;
       transition: width 80ms linear;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }
     .meter-fill.them { background: var(--them); }
     .meter-fill.me { background: var(--me); }
@@ -412,6 +424,7 @@
         <div id="cues" class="scroll">
           <div class="empty">Hit <strong>Cue</strong> (or run <code>meet-cue trigger</code> via Hyprland hotkey) whenever you want concise talking points.</div>
         </div>
+        <div id="cue-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
       </section>
 
       <section class="pane" aria-label="Live Transcript">
@@ -525,7 +538,16 @@
         }
       }
       if (inList) html += "</ul>";
-      return html || '<span class="thinking">Thinking...</span>';
+      return html;
+    }
+
+    function renderCueBody(rec) {
+      const html = renderMarkdown(rec.text);
+      if (html) return html;
+      if (rec.done) {
+        return rec.errEl.textContent ? "" : '<span class="thinking">No response.</span>';
+      }
+      return '<span class="thinking">Thinking...</span>';
     }
 
     function fmtTime(iso) {
@@ -573,19 +595,22 @@
           errEl: card.querySelector(".cue-err"),
           metaTimeEl: card.querySelector(".cue-time"),
           text: cue.content || "",
+          done: Boolean(cue.done),
         };
         state.cues.set(cue.id, rec);
+      } else if (cue.done) {
+        rec.done = true;
       }
-      rec.bodyEl.innerHTML = renderMarkdown(rec.text);
+      if (cue.error) {
+        rec.errEl.textContent = cue.error;
+      }
+      rec.bodyEl.innerHTML = renderCueBody(rec);
       if (cue.done) {
         rec.card.classList.remove("streaming");
         if (cue.model) {
           $("model-badge").textContent = cue.model;
           rec.metaTimeEl.textContent = `${fmtTime(cue.timestamp)} · ${cue.model}`;
         }
-      }
-      if (cue.error) {
-        rec.errEl.textContent = cue.error;
       }
     }
 
@@ -650,8 +675,7 @@
       }
     }
 
-    async function bootstrap() {
-      const snap = await fetch("/api/state").then((r) => r.json());
+    function applySnapshot(snap) {
       state.autoCue = snap.auto_cue;
       state.audioPaused = snap.audio_paused;
       $("ctx-text").value = snap.context || "";
@@ -660,90 +684,157 @@
       syncAutoBtn();
       syncPauseBtn();
 
+      state.cues.clear();
+      state.txCount = 0;
+      cuesEl.innerHTML = snap.cues.length
+        ? ""
+        : '<div class="empty">Hit <strong>Cue</strong> (or run <code>meet-cue trigger</code> via Hyprland hotkey) whenever you want concise talking points.</div>';
+      txEl.innerHTML = snap.transcript.length
+        ? ""
+        : '<div class="empty">Listening on PipeWire <code>[THEM]</code> + <code>[ME]</code>...</div>';
+      $("tx-count").textContent = "0 lines";
+
       for (const entry of snap.transcript) appendTranscript(entry);
       for (const cue of snap.cues) upsertCueCard(cue);
-      await loadSetupOptions(snap.them_source, snap.me_source);
+    }
+
+    function handleEvent(ev) {
+      switch (ev.type) {
+        case "transcript":
+          appendTranscript(ev);
+          break;
+        case "cue_start":
+          upsertCueCard({ id: ev.id, trigger: ev.trigger, timestamp: ev.timestamp, content: "", done: false });
+          break;
+        case "cue_thinking": {
+          const rec = state.cues.get(ev.id);
+          if (rec && !rec.text && !rec.done) rec.bodyEl.innerHTML = '<span class="thinking">Reasoning...</span>';
+          break;
+        }
+        case "cue_delta": {
+          const rec = state.cues.get(ev.id);
+          if (rec) {
+            rec.text += ev.delta;
+            rec.bodyEl.innerHTML = renderCueBody(rec);
+          }
+          break;
+        }
+        case "cue_done": {
+          const rec = state.cues.get(ev.id);
+          if (rec) {
+            rec.done = true;
+            rec.card.classList.remove("streaming");
+            if (ev.model) $("model-badge").textContent = ev.model;
+            if (ev.error) rec.errEl.textContent = ev.error;
+            rec.bodyEl.innerHTML = renderCueBody(rec);
+            const liveEl = $("cue-live");
+            if (liveEl) {
+              liveEl.textContent = rec.text.trim() || ev.error || "Cue completed.";
+            }
+          }
+          break;
+        }
+        case "level": {
+          const pct = Math.round((ev.level || 0) * 100);
+          const target = ev.speaker === "them" ? $("lvl-them") : $("lvl-me");
+          target.style.width = `${pct}%`;
+          break;
+        }
+        case "settings_updated":
+          state.autoCue = ev.auto_cue;
+          state.audioPaused = ev.audio_paused;
+          $("model-badge").textContent = ev.model || "auto model";
+          syncAutoBtn();
+          syncPauseBtn();
+          break;
+        case "cleared":
+          state.cues.clear();
+          state.txCount = 0;
+          cuesEl.innerHTML = '<div class="empty">Cleared.</div>';
+          txEl.innerHTML = '<div class="empty">Listening...</div>';
+          $("tx-count").textContent = "0 lines";
+          break;
+        case "resync":
+          resyncState();
+          break;
+      }
+    }
+
+    async function resyncState() {
+      try {
+        const res = await fetch("/api/state");
+        if (res.ok) applySnapshot(await res.json());
+      } catch {
+        // Non-fatal; next reconnect retries
+      }
+    }
+
+    async function bootstrap() {
+      let initialized = false;
+      let hadError = false;
+      const pendingEvents = [];
 
       const es = new EventSource("/api/events");
       es.onopen = () => {
         $("conn-dot").className = "dot live";
+        if (hadError && initialized) {
+          hadError = false;
+          resyncState();
+        }
       };
       es.onerror = () => {
+        hadError = true;
         $("conn-dot").className = "dot err";
       };
       es.onmessage = (msg) => {
         const ev = JSON.parse(msg.data);
-        switch (ev.type) {
-          case "transcript":
-            appendTranscript(ev);
-            break;
-          case "cue_start":
-            upsertCueCard({ id: ev.id, trigger: ev.trigger, timestamp: ev.timestamp, content: "", done: false });
-            break;
-          case "cue_thinking": {
-            const rec = state.cues.get(ev.id);
-            if (rec && !rec.text) rec.bodyEl.innerHTML = '<span class="thinking">Reasoning...</span>';
-            break;
-          }
-          case "cue_delta": {
-            const rec = state.cues.get(ev.id);
-            if (rec) {
-              rec.text += ev.delta;
-              rec.bodyEl.innerHTML = renderMarkdown(rec.text);
-            }
-            break;
-          }
-          case "cue_done": {
-            const rec = state.cues.get(ev.id);
-            if (rec) {
-              rec.card.classList.remove("streaming");
-              if (ev.model) $("model-badge").textContent = ev.model;
-              if (ev.error) rec.errEl.textContent = ev.error;
-            }
-            break;
-          }
-          case "level": {
-            const pct = Math.round((ev.level || 0) * 100);
-            const target = ev.speaker === "them" ? $("lvl-them") : $("lvl-me");
-            target.style.width = `${pct}%`;
-            break;
-          }
-          case "settings_updated":
-            state.autoCue = ev.auto_cue;
-            state.audioPaused = ev.audio_paused;
-            $("model-badge").textContent = ev.model || "auto model";
-            syncAutoBtn();
-            syncPauseBtn();
-            break;
-          case "cleared":
-            state.cues.clear();
-            state.txCount = 0;
-            cuesEl.innerHTML = '<div class="empty">Cleared.</div>';
-            txEl.innerHTML = '<div class="empty">Listening...</div>';
-            $("tx-count").textContent = "0 lines";
-            break;
+        if (!initialized) {
+          pendingEvents.push(ev);
+          return;
         }
+        handleEvent(ev);
       };
+
+      const snap = await fetch("/api/state").then((r) => r.json());
+      applySnapshot(snap);
+      initialized = true;
+      for (const ev of pendingEvents.splice(0)) {
+        handleEvent(ev);
+      }
+      loadSetupOptions(snap.them_source, snap.me_source);
     }
 
     async function triggerCue(prompt = null) {
-      await fetch("/api/trigger", {
+      const res = await fetch("/api/trigger", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt }),
       });
+      if (!res.ok) {
+        toast("Failed to trigger cue");
+        return false;
+      }
+      return true;
     }
 
     $("btn-cue").addEventListener("click", () => triggerCue());
 
     $("btn-auto").addEventListener("click", async () => {
-      state.autoCue = !state.autoCue;
-      syncAutoBtn();
-      await fetch("/api/settings", {
+      const prev = state.autoCue;
+      const next = !prev;
+      const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ auto_cue: state.autoCue }),
+        body: JSON.stringify({ auto_cue: next }),
       });
+      if (!res.ok) {
+        state.autoCue = prev;
+        syncAutoBtn();
+        toast("Failed to update auto-cue");
+        return;
+      }
+      state.autoCue = next;
+      syncAutoBtn();
       toast(state.autoCue ? "Auto-cue enabled" : "Auto-cue off (manual/hotkey)");
     });
 
@@ -751,22 +842,27 @@
       e.preventDefault();
       const input = $("ask-input");
       const val = input.value.trim();
-      input.value = "";
-      await triggerCue(val || null);
+      if (await triggerCue(val || null)) {
+        input.value = "";
+      }
     });
 
     $("btn-save-ctx").addEventListener("click", async () => {
-      await fetch("/api/context", {
+      const res = await fetch("/api/context", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ context: $("ctx-text").value }),
       });
+      if (!res.ok) {
+        toast("Failed to save context");
+        return;
+      }
       $("ctx-popover").hidePopover?.();
       toast("Context updated");
     });
 
     $("btn-save-cfg").addEventListener("click", async () => {
-      await fetch("/api/settings", {
+      const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -775,28 +871,45 @@
           model: $("sel-model").value,
         }),
       });
+      if (!res.ok) {
+        toast("Failed to apply settings");
+        return;
+      }
       $("cfg-popover").hidePopover?.();
       toast("Settings applied");
     });
 
     $("btn-pause").addEventListener("click", async () => {
-      state.audioPaused = !state.audioPaused;
-      syncPauseBtn();
-      await fetch("/api/settings", {
+      const prev = state.audioPaused;
+      const next = !prev;
+      const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ audio_paused: state.audioPaused }),
+        body: JSON.stringify({ audio_paused: next }),
       });
+      if (!res.ok) {
+        state.audioPaused = prev;
+        syncPauseBtn();
+        toast("Failed to update audio pause state");
+        return;
+      }
+      state.audioPaused = next;
+      syncPauseBtn();
       toast(state.audioPaused ? "Audio capture paused" : "Audio capture resumed");
     });
 
     $("btn-export").addEventListener("click", async () => {
-      const res = await fetch("/api/export", { method: "POST" }).then((r) => r.json());
-      toast(res.path ? `Saved: ${res.path}` : `Export error: ${res.error}`);
+      const r = await fetch("/api/export", { method: "POST" });
+      const res = await r.json().catch(() => ({}));
+      toast(r.ok && res.path ? `Saved: ${res.path}` : `Export error: ${res.error || r.status}`);
     });
 
     $("btn-clear").addEventListener("click", async () => {
-      await fetch("/api/clear", { method: "POST" });
+      const res = await fetch("/api/clear", { method: "POST" });
+      if (!res.ok) {
+        toast("Failed to clear session");
+        return;
+      }
       toast("Session cleared");
     });
 
