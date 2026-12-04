@@ -23,11 +23,15 @@ Rules:
 #[command(
     name = "meet-cue",
     version,
-    about = "Live local meeting copilot for PipeWire + CPU Whisper + Mesh-LLM"
+    about = "Live local meeting copilot for PipeWire + CPU Whisper + Mesh-LLM",
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
+
+    #[command(flatten)]
+    pub serve: ServeArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -339,6 +343,10 @@ fn collect_context_path(path: &Path, out: &mut Vec<String>) -> Result<()> {
         for f in files {
             collect_context_path(&f, out)?;
         }
+        return Ok(());
     }
-    Ok(())
+    anyhow::bail!(
+        "context path {} does not exist or is not a file/directory",
+        path.display()
+    );
 }

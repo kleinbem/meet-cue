@@ -98,7 +98,7 @@ context_paths = ["/home/martin/notes/current-project.md"]
 ## Local HTTP API
 
 - `GET /` — floating web UI
-- `GET /api/health` — LLM/STT readiness
+- `GET /api/health` — STT readiness and configured LLM endpoint information
 - `GET /api/state` — current transcript, cues, context, and settings
 - `GET /api/events` — SSE stream (`transcript`, `cue_start`, `cue_thinking`, `cue_delta`, `cue_done`, `level`, `settings_updated`, `context_updated`, `cleared`)
 - `POST /api/trigger` — fire a cue (`{"prompt": "..."}` optional)

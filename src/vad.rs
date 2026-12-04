@@ -55,6 +55,7 @@ pub struct SpeechSegmenter {
     pre_roll: VecDeque<[i16; FRAME_SAMPLES]>,
     pending_onset: Vec<[i16; FRAME_SAMPLES]>,
     in_speech: bool,
+    continuing_speech: bool,
     active_samples: Vec<i16>,
     active_speech_frames: usize,
     active_total_frames: usize,
@@ -69,6 +70,7 @@ impl SpeechSegmenter {
             cfg,
             noise_floor: 0.004,
             in_speech: false,
+            continuing_speech: false,
             active_samples: Vec::new(),
             active_speech_frames: 0,
             active_total_frames: 0,
@@ -128,7 +130,8 @@ impl SpeechSegmenter {
             let reached_cap = self.active_total_frames >= self.cfg.max_utterance_frames;
 
             if reached_silence || reached_cap {
-                utterance = self.finalize();
+                let keep_continuing = reached_cap && !reached_silence;
+                utterance = self.finalize(keep_continuing);
             }
         }
 
@@ -142,21 +145,23 @@ impl SpeechSegmenter {
     /// Flushes any in-progress utterance (e.g. when stopping audio capture).
     pub fn flush(&mut self) -> Option<Vec<i16>> {
         if self.in_speech {
-            self.finalize()
+            self.finalize(false)
         } else {
             None
         }
     }
 
-    fn finalize(&mut self) -> Option<Vec<i16>> {
-        self.in_speech = false;
+    fn finalize(&mut self, keep_continuing: bool) -> Option<Vec<i16>> {
+        self.in_speech = keep_continuing;
         let speech_frames = self.active_speech_frames;
+        let was_continuing = self.continuing_speech;
+        self.continuing_speech = keep_continuing;
         self.active_speech_frames = 0;
         self.active_total_frames = 0;
         self.silence_frames = 0;
 
         let samples = std::mem::take(&mut self.active_samples);
-        if speech_frames >= self.cfg.min_speech_frames {
+        if (was_continuing && !samples.is_empty()) || speech_frames >= self.cfg.min_speech_frames {
             Some(samples)
         } else {
             None

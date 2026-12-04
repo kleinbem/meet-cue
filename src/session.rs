@@ -85,6 +85,7 @@ pub enum SessionEvent {
     ContextUpdated {
         length: usize,
     },
+    Resync,
     Cleared,
 }
 
@@ -103,6 +104,8 @@ pub struct SessionSnapshot {
 }
 
 pub struct MeetingSession {
+    pub id: String,
+    pub generation: u64,
     pub started_at: DateTime<Local>,
     pub transcript: Vec<TranscriptEntry>,
     pub cues: Vec<CueCard>,
@@ -120,6 +123,8 @@ pub struct MeetingSession {
 impl MeetingSession {
     pub fn from_config(cfg: &crate::config::AppConfig, context: String) -> Self {
         Self {
+            id: Uuid::new_v4().to_string(),
+            generation: 0,
             started_at: Local::now(),
             transcript: Vec::new(),
             cues: Vec::new(),
@@ -227,12 +232,42 @@ impl MeetingSession {
     }
 
     pub fn export_markdown(&self, export_dir: &PathBuf) -> Result<PathBuf> {
+        use std::io::Write;
         std::fs::create_dir_all(export_dir)
             .with_context(|| format!("creating export dir {}", export_dir.display()))?;
-        let filename = format!("meeting-{}.md", self.started_at.format("%Y-%m-%d_%H-%M-%S"));
-        let path = export_dir.join(filename);
-        std::fs::write(&path, self.to_markdown())
-            .with_context(|| format!("writing transcript to {}", path.display()))?;
-        Ok(path)
+        let short_id = &self.id[..8.min(self.id.len())];
+        let base = format!(
+            "meeting-{}-{short_id}",
+            self.started_at.format("%Y-%m-%d_%H-%M-%S")
+        );
+        let body = self.to_markdown();
+        for suffix in 0u32..1000 {
+            let filename = if suffix == 0 {
+                format!("{base}.md")
+            } else {
+                format!("{base}-{suffix}.md")
+            };
+            let path = export_dir.join(filename);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    file.write_all(body.as_bytes())
+                        .with_context(|| format!("writing transcript to {}", path.display()))?;
+                    return Ok(path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("writing transcript to {}", path.display()));
+                }
+            }
+        }
+        anyhow::bail!(
+            "could not allocate unique export filename in {}",
+            export_dir.display()
+        )
     }
 }

@@ -20,9 +20,11 @@ devices:
     cargo run -- devices
 
 # Run meet-cue live server
+[positional-arguments]
 run *args:
-    cargo run -- serve {{args}}
+    cargo run -- serve "$@"
 
 # Trigger a cue on the running daemon
+[positional-arguments]
 trigger *args:
-    cargo run -- trigger {{args}}
+    cargo run -- trigger "$@"

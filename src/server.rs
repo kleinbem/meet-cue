@@ -9,11 +9,12 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{error, info, warn};
 
 use crate::audio::{CapturedUtterance, ChannelCapture, LevelUpdate, list_audio_devices};
@@ -30,14 +31,20 @@ struct CaptureHandles {
 }
 
 impl CaptureHandles {
-    fn stop_all(&mut self) {
+    async fn stop_all(&mut self) {
         if let Some(h) = self.them.take() {
-            h.stop();
+            h.stop().await;
         }
         if let Some(h) = self.me.take() {
-            h.stop();
+            h.stop().await;
         }
     }
+}
+
+struct ActiveCueTask {
+    id: String,
+    cancel_tx: watch::Sender<bool>,
+    handle: JoinHandle<()>,
 }
 
 pub struct AppState {
@@ -46,10 +53,11 @@ pub struct AppState {
     pub stt: Option<SttClient>,
     pub session: RwLock<MeetingSession>,
     pub events_tx: broadcast::Sender<SessionEvent>,
-    active_cue_task: Mutex<Option<JoinHandle<()>>>,
+    active_cue_task: Mutex<Option<ActiveCueTask>>,
     captures: Mutex<CaptureHandles>,
-    utterance_tx: mpsc::Sender<CapturedUtterance>,
+    utterance_tx: Mutex<Option<mpsc::Sender<CapturedUtterance>>>,
     level_tx: mpsc::Sender<LevelUpdate>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -66,6 +74,7 @@ impl AppState {
         let (events_tx, _) = broadcast::channel(512);
         let (utterance_tx, utterance_rx) = mpsc::channel(32);
         let (level_tx, level_rx) = mpsc::channel(64);
+        let (shutdown_tx, _) = watch::channel(false);
 
         let session = MeetingSession::from_config(&cfg, initial_context);
 
@@ -80,20 +89,31 @@ impl AppState {
                 them: None,
                 me: None,
             }),
-            utterance_tx,
+            utterance_tx: Mutex::new(Some(utterance_tx)),
             level_tx,
+            shutdown_tx,
         });
         (state, utterance_rx, level_rx)
     }
 
+    pub fn begin_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub async fn stop_audio_and_close_utterances(&self) {
+        let mut caps = self.captures.lock().await;
+        caps.stop_all().await;
+        let _ = self.utterance_tx.lock().await.take();
+    }
+
     pub async fn start_or_restart_audio(self: &Arc<Self>) {
+        let mut caps = self.captures.lock().await;
+        caps.stop_all().await;
+
         let (paused, them_src, me_src) = {
             let s = self.session.read().await;
             (s.audio_paused, s.them_source.clone(), s.me_source.clone())
         };
-
-        let mut caps = self.captures.lock().await;
-        caps.stop_all();
         if paused {
             info!("audio capture paused");
             return;
@@ -103,17 +123,20 @@ impl AppState {
                 "audio capture running without STT configured — levels work, transcription skipped"
             );
         }
+        let Some(utt_tx) = self.utterance_tx.lock().await.clone() else {
+            return;
+        };
 
         caps.them = Some(ChannelCapture::spawn(
             Speaker::Them,
             them_src,
-            self.utterance_tx.clone(),
+            utt_tx.clone(),
             self.level_tx.clone(),
         ));
         caps.me = Some(ChannelCapture::spawn(
             Speaker::Me,
             me_src,
-            self.utterance_tx.clone(),
+            utt_tx,
             self.level_tx.clone(),
         ));
     }
@@ -123,7 +146,7 @@ impl AppState {
         self: &Arc<Self>,
         mut utterance_rx: mpsc::Receiver<CapturedUtterance>,
         mut level_rx: mpsc::Receiver<LevelUpdate>,
-    ) {
+    ) -> JoinHandle<()> {
         let state_lvl = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(u) = level_rx.recv().await {
@@ -141,26 +164,33 @@ impl AppState {
                 let Some(stt) = state_stt.stt.clone() else {
                     continue;
                 };
+                let session_gen = state_stt.session.read().await.generation;
                 match stt.transcribe_wav(utt.wav_bytes).await {
                     Ok(text) if !text.is_empty() => {
                         info!(speaker = %utt.speaker, ms = utt.duration_ms, %text, "transcribed");
-                        let (entry, should_auto) = {
+                        let maybe = {
                             let mut s = state_stt.session.write().await;
-                            let entry =
-                                s.push_transcript(utt.speaker, text.clone(), utt.duration_ms);
-                            let auto = utt.speaker == Speaker::Them
-                                && s.can_auto_cue()
-                                && looks_like_question(&text);
-                            if auto {
-                                s.last_auto_cue = Some(Instant::now());
+                            if s.generation != session_gen {
+                                None
+                            } else {
+                                let entry =
+                                    s.push_transcript(utt.speaker, text.clone(), utt.duration_ms);
+                                let auto = utt.speaker == Speaker::Them
+                                    && s.can_auto_cue()
+                                    && looks_like_question(&text);
+                                if auto {
+                                    s.last_auto_cue = Some(Instant::now());
+                                }
+                                Some((entry, auto))
                             }
-                            (entry, auto)
                         };
-                        let _ = state_stt.events_tx.send(SessionEvent::Transcript(entry));
-                        if should_auto {
-                            state_stt
-                                .trigger_cue(None, "Auto-detected question".to_string())
-                                .await;
+                        if let Some((entry, should_auto)) = maybe {
+                            let _ = state_stt.events_tx.send(SessionEvent::Transcript(entry));
+                            if should_auto {
+                                state_stt
+                                    .trigger_cue(None, "Auto-detected question".to_string())
+                                    .await;
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -169,7 +199,7 @@ impl AppState {
                     }
                 }
             }
-        });
+        })
     }
 
     /// Fires a streaming LLM cue, cancelling any previous in-flight cue first.
@@ -180,7 +210,18 @@ impl AppState {
     ) -> String {
         let mut guard = self.active_cue_task.lock().await;
         if let Some(prev) = guard.take() {
-            prev.abort();
+            let _ = prev.cancel_tx.send(true);
+            let _ = prev.handle.await;
+            let err_msg = Some("Cancelled by newer cue".to_string());
+            {
+                let mut s = self.session.write().await;
+                s.finish_cue(&prev.id, String::new(), err_msg.clone());
+            }
+            let _ = self.events_tx.send(SessionEvent::CueDone {
+                id: prev.id,
+                model: String::new(),
+                error: err_msg,
+            });
         }
 
         let (cue, transcript, context, model_override) = {
@@ -203,6 +244,7 @@ impl AppState {
 
         let state = Arc::clone(self);
         let id_for_task = cue_id.clone();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let handle = tokio::spawn(async move {
             let (tok_tx, mut tok_rx) = mpsc::channel::<CueToken>(128);
             let state_rx = Arc::clone(&state);
@@ -230,19 +272,23 @@ impl AppState {
                 }
             });
 
-            let result = state
-                .llm
-                .stream_cue(
+            let result = tokio::select! {
+                res = state.llm.stream_cue(
                     model_override.as_deref(),
                     &state.cfg.system_prompt,
                     &context,
                     &transcript,
                     custom_instruction.as_deref(),
                     tok_tx,
-                )
-                .await;
+                ) => Some(res),
+                _ = cancel_rx.changed() => None,
+            };
 
             let _ = forwarder.await;
+
+            let Some(result) = result else {
+                return;
+            };
 
             let (model, err_msg) = match result {
                 Ok(model) => (model, None),
@@ -263,7 +309,11 @@ impl AppState {
             });
         });
 
-        *guard = Some(handle);
+        *guard = Some(ActiveCueTask {
+            id: cue_id.clone(),
+            cancel_tx,
+            handle,
+        });
         cue_id
     }
 }
@@ -330,12 +380,27 @@ async fn api_events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(ev) => serde_json::to_string(&ev)
-            .ok()
-            .map(|json| Ok(Event::default().data(json))),
-        Err(_) => None,
-    });
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let stream = BroadcastStream::new(rx)
+        .take_until(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .filter_map(|item| {
+            std::future::ready(match item {
+                Ok(ev) => serde_json::to_string(&ev)
+                    .ok()
+                    .map(|json| Ok(Event::default().data(json))),
+                Err(BroadcastStreamRecvError::Lagged(_)) => {
+                    serde_json::to_string(&SessionEvent::Resync)
+                        .ok()
+                        .map(|json| Ok(Event::default().data(json)))
+                }
+            })
+        });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
@@ -514,6 +579,7 @@ async fn api_export(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 async fn api_clear(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     {
         let mut s = state.session.write().await;
+        s.generation = s.generation.wrapping_add(1);
         s.transcript.clear();
         s.cues.clear();
     }

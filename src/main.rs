@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -24,14 +25,12 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    match cli
-        .command
-        .unwrap_or_else(|| Command::Serve(Box::default()))
-    {
-        Command::Serve(args) => run_serve(*args).await,
-        Command::Trigger(args) => run_trigger(args).await,
-        Command::Devices => run_devices().await,
-        Command::DownloadModel(args) => run_download_model(args).await,
+    match cli.command {
+        Some(Command::Serve(args)) => run_serve(*args).await,
+        Some(Command::Trigger(args)) => run_trigger(args).await,
+        Some(Command::Devices) => run_devices().await,
+        Some(Command::DownloadModel(args)) => run_download_model(args).await,
+        None => run_serve(cli.serve).await,
     }
 }
 
@@ -74,12 +73,18 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let (state, utterance_rx, level_rx) =
         AppState::new(cfg.clone(), llm, stt_client, initial_context);
-    state.spawn_audio_workers(utterance_rx, level_rx);
+    let stt_worker = state.spawn_audio_workers(utterance_rx, level_rx);
     state.start_or_restart_audio().await;
 
-    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
+    let raw_host = cfg.host.trim();
+    let ip_str = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let ip: std::net::IpAddr = ip_str
         .parse()
-        .with_context(|| format!("invalid bind address {}:{}", cfg.host, cfg.port))?;
+        .with_context(|| format!("invalid bind host {raw_host:?}"))?;
+    let addr = SocketAddr::new(ip, cfg.port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
@@ -96,9 +101,16 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     println!("  Hotkey trigger: `meet-cue trigger` (or POST http://{addr}/api/trigger)");
 
     let app = build_router(state.clone());
+    let shutdown_state = Arc::clone(&state);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_state.begin_shutdown();
+        })
         .await?;
+
+    state.stop_audio_and_close_utterances().await;
+    let _ = stt_worker.await;
 
     // Auto-export non-empty transcript on clean exit.
     let s = state.session.read().await;

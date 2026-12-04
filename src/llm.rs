@@ -159,38 +159,64 @@ impl LlmClient {
         };
 
         let url = format!("{}/chat/completions", self.base_url);
-        let mut req = self.http.post(&url).json(&payload);
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(90))
+            .json(&payload);
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
 
-        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        let mut resp = req.send().await.with_context(|| format!("POST {url}"))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("LLM {url} returned {status}: {}", err_body.trim());
+            const MAX_ERR_BYTES: usize = 4096;
+            let mut err_bytes = Vec::new();
+            let mut truncated = false;
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                let remaining = MAX_ERR_BYTES.saturating_sub(err_bytes.len());
+                if chunk.len() > remaining {
+                    err_bytes.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                err_bytes.extend_from_slice(&chunk);
+            }
+            let err_body = String::from_utf8_lossy(&err_bytes);
+            let suffix = if truncated { " (truncated)" } else { "" };
+            anyhow::bail!("LLM {url} returned {status}: {}{suffix}", err_body.trim());
         }
 
+        const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
         let mut bytes_stream = resp.bytes_stream();
-        let mut line_buf = String::new();
+        let mut line_buf: Vec<u8> = Vec::new();
         let mut think_filter = ThinkTagFilter::default();
         let mut emitted_thinking = false;
+        let mut has_visible = false;
 
-        while let Some(chunk) = bytes_stream.next().await {
+        'stream: while let Some(chunk) = bytes_stream.next().await {
             let bytes = chunk.context("reading LLM SSE stream")?;
-            let text = String::from_utf8_lossy(&bytes);
-            line_buf.push_str(&text);
+            line_buf.extend_from_slice(&bytes);
 
-            while let Some(pos) = line_buf.find('\n') {
-                let line = line_buf[..pos].trim_end_matches('\r').to_string();
-                line_buf.drain(..=pos);
+            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
+                let line_bytes = raw_line.strip_suffix(b"\n").unwrap_or(&raw_line);
+                let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+                if line_bytes.len() > MAX_SSE_LINE_BYTES {
+                    anyhow::bail!("LLM SSE line exceeded {MAX_SSE_LINE_BYTES} bytes");
+                }
+                let line = String::from_utf8_lossy(line_bytes);
 
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
                 let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data.is_empty() {
                     continue;
+                }
+                if data == "[DONE]" {
+                    break 'stream;
                 }
 
                 let Ok(parsed) = serde_json::from_str::<StreamChunk>(data) else {
@@ -217,17 +243,32 @@ impl LlmClient {
                         emitted_thinking = true;
                         let _ = token_tx.send(CueToken::Thinking).await;
                     }
-                    if !visible.is_empty() && token_tx.send(CueToken::Text(visible)).await.is_err()
-                    {
-                        return Ok(model);
+                    if !visible.is_empty() {
+                        if !visible.trim().is_empty() {
+                            has_visible = true;
+                        }
+                        if token_tx.send(CueToken::Text(visible)).await.is_err() {
+                            return Ok(model);
+                        }
                     }
                 }
+            }
+
+            if line_buf.len() > MAX_SSE_LINE_BYTES {
+                anyhow::bail!("LLM SSE line exceeded {MAX_SSE_LINE_BYTES} bytes");
             }
         }
 
         let tail = think_filter.finish();
         if !tail.is_empty() {
+            if !tail.trim().is_empty() {
+                has_visible = true;
+            }
             let _ = token_tx.send(CueToken::Text(tail)).await;
+        }
+
+        if !has_visible {
+            anyhow::bail!("LLM stream ended without visible cue text");
         }
 
         Ok(model)
