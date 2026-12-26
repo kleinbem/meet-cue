@@ -1,0 +1,6 @@
+# chrono is flagged as unmaintained (informational, no security vulnerability).
+# tracking: chronotope/chrono#1768
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-03-11
+reason = "Informational unmaintained advisory for chrono (no security vulnerability); direct timestamp dependency pending jiff migration; tracking: chronotope/chrono#1768"
