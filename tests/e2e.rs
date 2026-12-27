@@ -163,4 +163,56 @@ async fn end_to_end_stt_transcript_and_streaming_cue() {
     let exported_md = std::fs::read_to_string(exported_path).unwrap();
     assert!(exported_md.contains("[THEM]"));
     assert!(exported_md.contains("encrypted Btrfs + restic."));
+
+    // 5. Verify health, context, settings, and clear endpoints
+    let health: serde_json::Value = http
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+
+    let ctx_resp = http
+        .post(format!("{base}/api/context"))
+        .json(&json!({ "context": "Updated meeting notes" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ctx_resp.status().is_success());
+
+    let set_resp = http
+        .post(format!("{base}/api/settings"))
+        .json(&json!({ "auto_cue": true, "model": "custom-model" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(set_resp.status().is_success());
+
+    let after_settings: serde_json::Value = http
+        .get(format!("{base}/api/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_settings["context"], "Updated meeting notes");
+    assert_eq!(after_settings["auto_cue"], true);
+    assert_eq!(after_settings["model"], "custom-model");
+
+    let clear_resp = http.post(format!("{base}/api/clear")).send().await.unwrap();
+    assert!(clear_resp.status().is_success());
+    let after_clear: serde_json::Value = http
+        .get(format!("{base}/api/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_clear["transcript"].as_array().unwrap().is_empty());
+    assert!(after_clear["cues"].as_array().unwrap().is_empty());
 }
